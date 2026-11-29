@@ -25,7 +25,7 @@ import os as _os
 import re as _re
 import urllib.request as _urlreq
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 CURSO_NOMBRE = "The Agentic Data Scientist"
 ESCUELA = "Augmented Learning Labs"
 TUTORIAL_URL = "https://learninglabs.pages.dev/colab.html"
@@ -791,6 +791,8 @@ class Sesion:
         self.aviso_url = (curso.get("aviso_url") or "").strip()
         self.registrar_invitados = curso.get("registrar_invitados", True)
         self.cola_archivo = curso.get("cola_archivo") or COLA_ARCHIVO
+        # Segundos que el login sigue intentando si no hay red (corte breve o entorno recién reiniciado).
+        self.paciencia_login = float(curso.get("paciencia_login", 25))
         self.sesion_id = str(uuid.uuid4())
         self.modo = "invitado"
         self.motivo = None
@@ -816,6 +818,25 @@ class Sesion:
         self.niveles = None
 
     # -- HTTP --------------------------------------------------------------
+    def _cliente_http(self, renovar=False):
+        """requests.Session propia, creada al primer uso: reutiliza la conexión TLS entre peticiones.
+
+        Devuelve (sesión, recién_creada). Vive fuera del estado que se serializa (ver __getstate__).
+        """
+        import requests
+        s = self.__dict__.get("_sesion_http")
+        if s is not None and not renovar:
+            return s, False
+        if s is not None:
+            s.close()
+        s = self._sesion_http = requests.Session()
+        return s, True
+
+    def __getstate__(self):
+        estado = self.__dict__.copy()
+        estado.pop("_sesion_http", None)
+        return estado
+
     def _http(self, metodo, ruta, cuerpo=None, prefer=None, reintento=True, intentos=3):
         import time
         import requests
@@ -827,9 +848,17 @@ class Sesion:
             if prefer:
                 encabezados["Prefer"] = prefer
             error = None
+            peticion = dict(method=metodo, url=self.url + ruta, headers=encabezados,
+                            data=None if cuerpo is None else _json.dumps(cuerpo), timeout=8)
             try:
-                r = requests.request(metodo, self.url + ruta, headers=encabezados,
-                                     data=None if cuerpo is None else _json.dumps(cuerpo), timeout=8)
+                cliente, nueva = self._cliente_http()
+                try:
+                    r = cliente.request(**peticion)
+                except requests.ConnectionError as e:
+                    if nueva or isinstance(e, requests.Timeout):
+                        raise
+                    # La conexión guardada pudo morir (corte, servidor reiniciado): sesión nueva en este mismo intento.
+                    r = self._cliente_http(renovar=True)[0].request(**peticion)
             except Exception as e:
                 error = ErrorBackend("Sin conexión con la base de datos (%s)." % type(e).__name__, None, True)
             else:
@@ -865,6 +894,21 @@ class Sesion:
         self.usuario_id = datos["user"]["id"]
         self.correo = datos["user"].get("email", correo)
 
+    def _entrar_con_paciencia(self, correo, clave):
+        """Login que aguanta un corte breve: reintenta solo fallas temporales, con espera creciente, hasta
+        paciencia_login segundos. Una clave incorrecta (400) falla al instante."""
+        import time
+        limite = time.monotonic() + self.paciencia_login
+        espera = 2.0
+        while True:
+            try:
+                return self._entrar(correo, clave)
+            except ErrorBackend as e:
+                if not e.temporal or time.monotonic() + espera > limite:
+                    raise
+                time.sleep(espera)
+                espera = min(espera * 2, 8.0)
+
     def conectar(self):
         if not self.url or not self.clave_publica:
             self.motivo = "El curso todavía no está conectado a la base de datos."
@@ -875,7 +919,7 @@ class Sesion:
             return self._como_invitado()
         correo = ident if "@" in ident else "%s@%s" % (ident.lower(), self.dominio)
         try:
-            self._entrar(correo, clave)
+            self._entrar_con_paciencia(correo, clave)
         except ErrorBackend as e:
             if e.codigo == 400 and e.causa == "email_not_confirmed":
                 self.motivo = ("Tu cuenta (%s) existe pero su correo no está confirmado. Pídele a tu profesor que "
@@ -887,8 +931,13 @@ class Sesion:
                                % esc(correo))
                 self.motivo_codigo = "clave_incorrecta"
             else:
-                self.motivo = "No pude conectarme al registro del curso. " + str(e)
-                self.motivo_codigo = "sin_conexion" if e.temporal else "otro"
+                if e.temporal:
+                    self.motivo = ("No hay conexión con el registro del curso (%s). Revisa tu internet y vuelve a ejecutar "
+                                   "esta celda antes de seguir: lo que ya habías registrado no se pierde." % esc(str(e)))
+                    self.motivo_codigo = "sin_conexion"
+                else:
+                    self.motivo = "No pude conectarme al registro del curso. " + str(e)
+                    self.motivo_codigo = "otro"
             self._token = None
             self.usuario_id = None
             return self._como_invitado()
